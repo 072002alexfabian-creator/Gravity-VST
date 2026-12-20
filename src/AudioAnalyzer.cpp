@@ -197,8 +197,25 @@ public:
             if (! (v.score[cat] >= 0.25f && v.score[cat] >= 0.5f * v.score[best])) continue;
             v.include[cat] = true;
             int endMs = 60;
-            for (int i = (int) std::min<size_t> (bp.size(), (size_t) maxLen[cat]) - 1; i >= 0; --i)
-                if (bp[(size_t) i] > floorLvl) { endMs = i + 2; break; }
+            if (cat == Kick)
+            {
+                // solo cuenta la energia grave (<~120 Hz): una voz o melodia encima no alarga el clip
+                std::vector<float> lowEnv;
+                const int step = (int) ms (1);
+                for (int i = off; i + step <= len; i += step)
+                {
+                    const double e = (cum[bSub][(size_t) (i + step)] - cum[bSub][(size_t) i]) + (cum[bKick][(size_t) (i + step)] - cum[bKick][(size_t) i]);
+                    lowEnv.push_back ((float) std::sqrt (e / step));
+                }
+                float lp = 0;
+                for (size_t i = 0; i < std::min<size_t> (lowEnv.size(), 60); ++i) lp = std::max (lp, lowEnv[i]);
+                endMs = 60;
+                for (int i = (int) std::min<size_t> (lowEnv.size(), (size_t) maxLen[cat]) - 1; i >= 0; --i)
+                    if (lowEnv[(size_t) i] > lp * 0.04f) { endMs = i + 2; break; }     // -28 dB
+            }
+            else
+                for (int i = (int) std::min<size_t> (bp.size(), (size_t) maxLen[cat]) - 1; i >= 0; --i)
+                    if (bp[(size_t) i] > floorLvl) { endMs = i + 2; break; }
             endMs = juce::jlimit (60, maxLen[cat], endMs);
             if (gapMs < endMs + 3) endMs = (int) std::max (0.0, gapMs - 3.0);
             v.end[cat] = std::min<int64_t> (total, c.start + ms (endMs));
@@ -437,6 +454,7 @@ std::shared_ptr<Song> AudioAnalyzer::analyze (std::shared_ptr<const juce::AudioB
 }
 
 // ---------------------------------------------------------------------------------
+constexpr int N_PRE = 2048;
 namespace
 {
 float monoAt (const juce::AudioBuffer<float>& b, int64_t i)
@@ -465,17 +483,34 @@ int64_t snapZero (const juce::AudioBuffer<float>& b, int64_t at, int radius)
 float stopWeight (int cat, float f)
 {
     float s = 0;
-    if (cat == Kick)  s = smooth (500.0f, 1500.0f, f);
+    if (cat == Kick)  s = smooth (160.0f, 420.0f, f);
     if (cat == Snare) s = 1.0f - smooth (55.0f, 110.0f, f);
     if (cat == Clap)  s = 1.0f - smooth (180.0f, 380.0f, f);
     return s;
 }
 
-void cleanChannel (float* x, int n, double sr, int cat, float clean, int protectedN)
+void cleanChannel (float* x, int n, double sr, int cat, float clean, int protectedN, const float* pre, int preN)
 {
     if (n < 64) return;
     juce::dsp::FFT fft (kOrder);
     const int H = kHop, N = kN;
+    // fondo musical: espectro medio de lo que sonaba justo ANTES del golpe (notas sostenidas, voces, acordes)
+    std::vector<float> bg ((size_t) N / 2 + 1, 0.0f);
+    bool haveBg = false;
+    if (pre != nullptr && preN >= N)
+    {
+        std::vector<float> fr ((size_t) N * 2);
+        int count = 0;
+        for (int st = 0; st + N <= preN; st += H)
+        {
+            for (int i = 0; i < N; ++i) fr[(size_t) i] = pre[st + i] * (0.5f * (1.0f - std::cos (2.0f * juce::MathConstants<float>::pi * (float) i / (float) N)));
+            std::fill (fr.begin() + N, fr.end(), 0.0f);
+            fft.performRealOnlyForwardTransform (fr.data(), true);
+            for (int k = 0; k <= N / 2; ++k) { const float m = std::hypot (fr[(size_t) 2 * k], fr[(size_t) 2 * k + 1]); bg[(size_t) k] += m * m; }
+            ++count;
+        }
+        if (count > 0) { for (auto& v : bg) v = std::sqrt (v / (float) count); haveBg = true; }
+    }
     std::vector<float> in ((size_t) n + 2 * N, 0.0f), out (in.size(), 0.0f), win ((size_t) N), orig (x, x + n);
     std::copy (x, x + n, in.begin() + N);
     for (int i = 0; i < N; ++i) win[(size_t) i] = std::sqrt (0.5f * (1.0f - std::cos (2.0f * juce::MathConstants<float>::pi * (float) i / (float) N)));
@@ -503,8 +538,14 @@ void cleanChannel (float* x, int n, double sr, int cat, float clean, int protect
             const float freq = (float) k * (float) sr / (float) N;
             float sw = stopWeight (cat, freq);
             if (cat == Kick) sw = std::max (sw, 1.0f - smooth (15.0f, 30.0f, freq));   // sin rumble
-            float g = std::pow (10.0f, -36.0f * clean * sw * tw / 20.0f);
+            float g = std::pow (10.0f, -(cat == Kick ? 54.0f : 36.0f) * clean * sw * tw / 20.0f);
             const float mag = std::hypot (d[2 * k], d[2 * k + 1]);
+            if (haveBg && mag > 1e-9f)
+            {
+                // resta del fondo musical (sustracion espectral): lo sostenido baja, el golpe (transitorio) se queda
+                const float sub = juce::jmax (1.0f - 0.9f * clean, 1.0f - 1.6f * clean * bg[(size_t) k] * 1.27f / mag);
+                g *= 1.0f + (juce::jlimit (0.0f, 1.0f, sub) - 1.0f) * tw;
+            }
             if (thr > 0 && mag < thr)
             {
                 const float gr = std::max (mag / thr, resFloor);
@@ -576,7 +617,10 @@ juce::AudioBuffer<float> AudioAnalyzer::renderClip (const Song& song, int catego
     const int protectedN = (int) (juce::jmap (clean01, 16.0f, 6.0f) * (float) sr / 1000.0f);
     if (clean01 > 0.0f)
     {
-        for (int c = 0; c < out.getNumChannels(); ++c) cleanChannel (out.getWritePointer (c), len, sr, category, clean01, protectedN);
+        const int preN = N_PRE;
+        for (int c = 0; c < out.getNumChannels(); ++c)
+            cleanChannel (out.getWritePointer (c), len, sr, category, clean01, protectedN,
+                          s - preN - 128 >= 0 ? src.getReadPointer (c) + (s - preN - 128) : nullptr, preN);
         gateTail (out, sr, clean01, protectedN);
     }
 
