@@ -333,7 +333,6 @@ void GravityEditor::paint (juce::Graphics& g)
     if (! live) g.beginTransparencyLayer (0.40f);
     {
         const Colour lab = live ? pal.fg : pal.dimText;
-        text (g, "GOLPE", Rectangle<float> (16, 263, 42, 28), 13.0f, juce::Justification::centredLeft, lab.withAlpha (live ? 0.85f : 1.0f));
         auto arrow = [&] (Rectangle<float> r, bool left)
         {
             g.setColour (kLime); g.fillEllipse (r);
@@ -379,15 +378,8 @@ void GravityEditor::paint (juce::Graphics& g)
         g.setColour (pal.footFill); g.fillRect (f.withTrimmedTop (3));
         g.setColour (kLime); g.fillRect (f.withHeight (3.0f));
         g.restoreState();
-        juce::String msg = U ("Arrastra una canci\xc3\xb3n para empezar");
-        if (st == AudioAnalyzer::State::decoding) msg = U ("Decodificando\xe2\x80\xa6 ") + juce::String (juce::roundToInt (an.getProgress() * 100.0f)) + " %";
-        else if (st == AudioAnalyzer::State::analyzing)
-            msg = U ("Analizando\xe2\x80\xa6 ") + juce::String (juce::roundToInt (an.getProgress() * 100.0f)) + " %";
-        else if (st == AudioAnalyzer::State::failed) msg = an.getError();
-        else if (st == AudioAnalyzer::State::cancelled && clip == nullptr) msg = U ("An\xc3\xa1lisis cancelado");
-        else if (clip != nullptr)
-            msg = U ("Arrastra el WAV a la Playlist \xc2\xb7 24 bits / ") + juce::String (proc.getClipSampleRate() / 1000.0, 1) + " kHz";
-        text (g, msg, Rectangle<float> (16, f.getY() + 3, 340, f.getHeight() - 6), 12.5f, juce::Justification::centredLeft, pal.footText);
+        if (st == AudioAnalyzer::State::failed)
+            text (g, an.getError(), Rectangle<float> (16, f.getY() + 3, 340, f.getHeight() - 6), 12.5f, juce::Justification::centredLeft, pal.footText);
 
         const bool ai = AudioAnalyzer::neuralEngineLoaded();
         pill (g, Rectangle<float> (W - 16.0f - 112.0f, f.getY() + 9, 112, 19), ai ? "IA: ACTIVADA" : "IA: NO CARGADA",

@@ -14,7 +14,7 @@ constexpr int kOrder = 10;               // FFT de 1024 puntos
 constexpr int kN = 1 << kOrder;
 constexpr int kHop = 256;
 constexpr uint32_t kCacheMagic = 0x47525631;   // "GRV1"
-constexpr int kCacheVersion = 3;
+constexpr int kCacheVersion = 5;
 
 // Huella del archivo (FNV-1a de 64 bits sobre todo el contenido + tamano)
 juce::String fileHash (const juce::File& f)
@@ -80,11 +80,12 @@ struct Candidate { int64_t start = 0; float peak = 0; };
 
 struct Verdict
 {
-    int cat = -1;
     float score[3] { 0, 0, 0 };
-    float clean = 0, peak = 0;
-    int64_t end = 0;
-    bool contaminated = false;
+    bool include[3] { false, false, false };
+    float clean[3] { 0, 0, 0 };
+    int64_t end[3] { 0, 0, 0 };
+    bool contaminated[3] { false, false, false };
+    float peak = 0;
     bool noise = false;     // no parece bombo/caja/palmas
 };
 
@@ -97,7 +98,7 @@ public:
     Verdict run (const float* x, int64_t total, const Candidate& c, const Candidate* next)
     {
         Verdict v;
-        const int64_t w0 = std::max<int64_t> (0, c.start - ms (50));
+        const int64_t w0 = std::max<int64_t> (0, c.start - ms (100));
         const int64_t w1 = std::min<int64_t> (total, c.start + ms (420));
         const int n = (int) (w1 - w0);
         if (n < ms (30)) { v.noise = true; return v; }
@@ -120,16 +121,18 @@ public:
         }
 
         // ---------- rasgos ----------
-        const double eT = seg (bTotal, 0, 80) + 1e-12;
-        const float lowShare = (float) ((seg (bSub, 0, 80) + seg (bKick, 0, 80)) / eT);
-        const float snBodyShare = (float) (seg (bSnBody, 0, 60) / (seg (bTotal, 0, 60) + 1e-12));
-        const float hiShare = (float) (seg (bHigh, 0, 100) / (seg (bTotal, 0, 100) + 1e-12));
-        const float midShare = (float) (seg (bMid, 0, 100) / (seg (bTotal, 0, 100) + 1e-12));
-        const double early = seg (bTotal, 0, 40) / 40.0 + 1e-12;
-        const double late = seg (bTotal, 100, 300) / 200.0;
+        const double eT = segD (bTotal, 0, 80) + 1e-12;
+        const float lowShare = juce::jlimit (0.0f, 1.0f, (float) ((segD (bSub, 0, 80) + segD (bKick, 0, 80)) / eT));
+        const float snBodyShare = juce::jlimit (0.0f, 1.0f, (float) (segD (bSnBody, 0, 60) / (segD (bTotal, 0, 60) + 1e-12)));
+        const float hiShare = juce::jlimit (0.0f, 1.0f, (float) (segD (bHigh, 0, 100) / (segD (bTotal, 0, 100) + 1e-12)));
+        const float midShare = juce::jlimit (0.0f, 1.0f, (float) (segD (bMid, 0, 100) / (segD (bTotal, 0, 100) + 1e-12)));
+        const double early = segD (bTotal, 0, 40) / 40.0 + 1e-12;
+        const double late = segD (bTotal, 100, 300) / 200.0;
         const float r = (float) std::sqrt (late / early);
-        const double lateHi = seg (bHigh, 30, 200) / (seg (bTotal, 30, 200) + 1e-12);
-        const double lateLow = (seg (bSub, 40, 200) + seg (bKick, 40, 200)) / (seg (bTotal, 40, 200) + 1e-12);
+        // contaminacion tardia: cuanta energia de OTRA banda sigue sonando, comparada con la fuerza del propio ataque
+        const double earlyRate = segD (bTotal, 0, 40) / 40.0 + 1e-12;
+        const double lateHi = std::min (1.0, segD (bHigh, 30, 200) / 170.0 / earlyRate);
+        const double lateLow = std::min (1.0, (segD (bSub, 40, 200) + segD (bKick, 40, 200)) / 160.0 / earlyRate);
 
         // pico y cuando ocurre
         float pk = 0; int pkAt = 0;
@@ -141,26 +144,26 @@ public:
         // microgolpes en 1-5 kHz (aplauso)
         const int micro = countMicroPeaks();
 
-        // ---------- puntuaciones por familia ----------
-        const float kickDom = smooth (0.35f, 0.75f, lowShare);
+        // ---------- puntuaciones por familia (flexibles: en mezclas reales todo se solapa) ----------
+        const float kickDom = smooth (0.30f, 0.70f, lowShare);
         const float kickDecay = 1.0f - smooth (0.35f, 1.0f, r);
-        v.score[Kick] = kickDom * (0.7f + 0.3f * kickDecay) * (1.0f - 0.8f * smooth (0.30f, 0.65f, hiShare));
+        v.score[Kick] = kickDom * (0.7f + 0.3f * kickDecay) * (1.0f - 0.7f * smooth (0.35f, 0.75f, hiShare));
 
-        const float bodyOk = smooth (0.03f, 0.15f, snBodyShare);
-        const float noiseOk = smooth (0.15f, 0.50f, hiShare);
-        const float subPen = 1.0f - smooth (0.25f, 0.60f, lowShare);          // penaliza subgrave
-        const float sustPen = 1.0f - 0.7f * smooth (0.5f, 1.2f, r);           // penaliza sostenido (bleed)
-        v.score[Snare] = std::sqrt (bodyOk * noiseOk) * subPen * sustPen * (1.0f - 0.5f * smooth (2.5f, 4.0f, (float) micro));
+        const float bodyOk = smooth (0.010f, 0.09f, snBodyShare);
+        const float noiseOk = smooth (0.06f, 0.32f, hiShare);
+        const float subPen = 1.0f - 0.85f * smooth (0.40f, 0.85f, lowShare);   // penaliza subgrave
+        const float sustPen = 1.0f - 0.5f * smooth (0.6f, 1.4f, r);            // penaliza sostenido (bleed)
+        v.score[Snare] = std::sqrt (bodyOk * noiseOk) * subPen * sustPen * (1.0f - 0.4f * smooth (3.0f, 5.0f, (float) micro));
 
-        const float microOk = smooth (1.5f, 3.0f, (float) micro);
-        v.score[Clap] = std::sqrt (microOk * smooth (0.25f, 0.55f, midShare)) * (1.0f - smooth (0.12f, 0.40f, lowShare));
+        const float microOk = smooth (1.0f, 2.5f, (float) micro);
+        v.score[Clap] = std::sqrt (microOk * smooth (0.12f, 0.45f, midShare)) * (1.0f - 0.85f * smooth (0.25f, 0.65f, lowShare));
 
+        if (segD (bTotal, 0, 60) < 1e-3 * (seg (bTotal, 0, 60) + 1e-12)) { v.noise = true; return v; }
         int best = 0;
         for (int k = 1; k < 3; ++k) if (v.score[k] > v.score[best]) best = k;
-        v.cat = best;
-        if (v.score[best] < 0.30f) { v.noise = true; return v; }
+        if (v.score[best] < 0.25f) { v.noise = true; return v; }
 
-        // ---------- final natural del golpe ----------
+        // ---------- bloques de 1 ms para hallar el final natural ----------
         static const int maxLen[3] = { 500, 350, 300 };
         const int blocks = (int) (ms (1) > 0 ? ms (1) : 1);
         float peakAll = 0;
@@ -174,31 +177,43 @@ public:
         }
         for (size_t i = 0; i < std::min<size_t> (bp.size(), 40); ++i) peakAll = std::max (peakAll, bp[i]);
         const float floorLvl = peakAll * 0.01f;     // -40 dB
-        int endMs = 60;
-        for (int i = (int) std::min<size_t> (bp.size(), (size_t) maxLen[best]) - 1; i >= 0; --i)
-            if (bp[(size_t) i] > floorLvl) { endMs = i + 2; break; }
-        endMs = juce::jlimit (60, maxLen[best], endMs);
 
-        // ---------- contaminacion ----------
         double gapMs = 1e9;
         if (next != nullptr && next->peak >= 0.15f * pk)
             gapMs = (double) (next->start - c.start) * 1000.0 / sr;
-        if (gapMs < endMs + 3) endMs = (int) std::max (0.0, gapMs - 3.0);
-        v.end = c.start + ms (endMs);
-        if (v.end > total) v.end = total;
 
-        const double preMean = seg (bTotal, -25, -2) / 23.0, peakMean = seg (bTotal, 0, 30) / 30.0 + 1e-12;
-        const float preRatio = (float) std::sqrt (preMean / peakMean);
-        const float preScore = 1.0f - smooth (0.04f, 0.30f, preRatio);
+        // restos de un golpe anterior = el sonido de antes CAMBIA (cae); un fondo constante no cuenta
+        const double preLate = seg (bTotal, -45, -12) / 33.0, preEarly = seg (bTotal, -80, -47) / 33.0, peakMean = seg (bTotal, 0, 30) / 30.0 + 1e-12;
+        const float preRatio = (float) std::sqrt (std::abs (preLate - preEarly) / peakMean);
+        const double hLate = seg (bHigh, -45, -12) / 33.0, hEarly = seg (bHigh, -80, -47) / 33.0, hPeak = seg (bHigh, 0, 30) / 30.0 + 1e-12;
+        const float preRatioHi = (float) std::sqrt (std::abs (hLate - hEarly) / hPeak);
+        const float preScoreLow = 1.0f - smooth (0.04f, 0.30f, preRatio);        // bombo: se mira todo el espectro
+        const float preScoreHigh = 1.0f - smooth (0.04f, 0.30f, preRatioHi);     // caja/palmas: solo agudos (el bajo sostenido no cuenta)
         const float isoScore = smooth (50.0f, 200.0f, (float) std::min (gapMs, 1000.0));
-        float bleed = 1.0f;
-        if (best == Kick)  bleed = 1.0f - smooth (0.25f, 0.6f, (float) lateHi);
-        if (best == Snare) bleed = 1.0f - smooth (0.20f, 0.5f, (float) lateLow);
-        if (best == Clap)  bleed = 1.0f - smooth (0.20f, 0.5f, (float) lateLow);
         const float sharp = 1.0f - smooth (5.0f, 25.0f, tPeakMs);
 
-        v.clean = 0.30f * v.score[best] + 0.25f * preScore + 0.20f * isoScore + 0.15f * bleed + 0.10f * sharp;
-        v.contaminated = (preScore < 0.25f || isoScore < 0.12f || bleed < 0.2f || endMs < 60 || v.clean < 0.35f);
+        for (int cat = 0; cat < 3; ++cat)
+        {
+            if (! (v.score[cat] >= 0.25f && v.score[cat] >= 0.5f * v.score[best])) continue;
+            v.include[cat] = true;
+            int endMs = 60;
+            for (int i = (int) std::min<size_t> (bp.size(), (size_t) maxLen[cat]) - 1; i >= 0; --i)
+                if (bp[(size_t) i] > floorLvl) { endMs = i + 2; break; }
+            endMs = juce::jlimit (60, maxLen[cat], endMs);
+            if (gapMs < endMs + 3) endMs = (int) std::max (0.0, gapMs - 3.0);
+            v.end[cat] = std::min<int64_t> (total, c.start + ms (endMs));
+
+            float bleed = 1.0f;
+            if (cat == Kick)  bleed = 1.0f - smooth (0.10f, 0.40f, (float) lateHi);
+            else              bleed = 1.0f - smooth (0.10f, 0.40f, (float) lateLow);
+            const float preScore = cat == Kick ? preScoreLow : preScoreHigh;
+            // musica por debajo del golpe (bajo, acordes, voz): cuanto mas fuerte, peor puntua; si tapa al golpe, se descarta
+            const double bgRate = std::max (0.0, seg (bTotal, -60, -12) / 48.0);
+            const float musicRatio = (float) std::sqrt (bgRate / (seg (bTotal, 0, 40) / 40.0 + 1e-12));
+            const float musicScore = 1.0f - smooth (0.10f, 0.90f, musicRatio);
+            v.clean[cat] = 0.25f * v.score[cat] + 0.20f * preScore + 0.15f * isoScore + 0.10f * bleed + 0.05f * sharp + 0.25f * musicScore;
+            v.contaminated[cat] = (preScore < 0.25f || isoScore < 0.12f || bleed < 0.2f || endMs < 60 || v.clean[cat] < 0.30f || musicRatio > 1.0f);
+        }
         return v;
     }
 
@@ -209,6 +224,12 @@ private:
         const int ia = juce::jlimit (0, len, off + (int) (aMs * sr / 1000.0));
         const int ib = juce::jlimit (0, len, off + (int) (bMs * sr / 1000.0));
         return cum[b][(size_t) ib] - cum[b][(size_t) ia];
+    }
+    // energia del golpe sin el fondo que ya sonaba (bajo sostenido, acordes, ruido)
+    double segD (int b, double aMs, double bMs) const
+    {
+        const double rate = std::max (0.0, seg (b, -60, -12) / 48.0);
+        return std::max (0.0, seg (b, aMs, bMs) - rate * (bMs - aMs));
     }
     int countMicroPeaks()
     {
@@ -245,17 +266,28 @@ private:
 // ---------------------------------------------------------------------------------
 struct SongBuilder
 {
-    std::array<std::vector<Hit>, numCategories> hits;
+    std::array<std::vector<Hit>, numCategories> hits, spare;     // spare = contaminados (solo se usan si faltan ejemplos)
     std::array<int, numCategories> discarded { { 0, 0, 0 } };
 };
+constexpr int kMinExamples = 18;
 
 std::shared_ptr<Song> snapshot (const std::shared_ptr<const juce::AudioBuffer<float>>& audio, double sr,
                                 const SongBuilder& b, bool complete)
 {
     auto s = std::make_shared<Song>();
     s->audio = audio; s->sampleRate = sr; s->hits = b.hits; s->discarded = b.discarded; s->complete = complete;
-    for (auto& v : s->hits)
-        std::stable_sort (v.begin(), v.end(), [] (const Hit& a, const Hit& c) { return a.clean > c.clean; });
+    auto byClean = [] (const Hit& a, const Hit& c) { return a.clean > c.clean; };
+    for (size_t c = 0; c < s->hits.size(); ++c)
+    {
+        auto& v = s->hits[c];
+        std::stable_sort (v.begin(), v.end(), byClean);
+        if (false)      // pestana casi vacia: se completa con los menos malos
+        {
+            auto sp = b.spare[c];
+            std::stable_sort (sp.begin(), sp.end(), byClean);
+            for (auto& h : sp) { if ((int) v.size() >= kMinExamples) break; v.push_back (h); }
+        }
+    }
     return s;
 }
 
@@ -266,6 +298,9 @@ int64_t refineOnset (const float* m, int64_t total, int64_t frameStart, double s
     for (int64_t i = a; i < z; ++i) { const float v = std::abs (m[i]); if (v > pk) { pk = v; at = i; } }
     if (pk <= 0) return frameStart;
     const int64_t block = std::max<int64_t> (1, (int64_t) (sr * 0.0005));
+    float bg = 0;                                   // nivel del fondo justo antes del golpe
+    for (int64_t i = std::max<int64_t> (0, at - (int64_t) (sr * 0.060)); i < std::max<int64_t> (0, at - (int64_t) (sr * 0.035)); ++i) bg = std::max (bg, std::abs (m[i]));
+    const float thrAbs = std::max (0.12f * pk, bg < 0.6f * pk ? 1.4f * bg : 0.0f);
     const int64_t limit = std::max<int64_t> (0, at - (int64_t) (sr * 0.030));
     int64_t s = at;
     int quiet = 0;                       // bloques seguidos por debajo del umbral (tolera huecos entre microgolpes)
@@ -273,7 +308,7 @@ int64_t refineOnset (const float* m, int64_t total, int64_t frameStart, double s
     {
         float bm = 0;
         for (int64_t k = 0; k < block; ++k) bm = std::max (bm, std::abs (m[pos - block + k]));
-        if (bm >= 0.12f * pk) { s = pos - block; quiet = 0; } else ++quiet;
+        if (bm >= thrAbs) { s = pos - block; quiet = 0; } else ++quiet;
     }
     return s;
 }
@@ -346,11 +381,15 @@ std::shared_ptr<Song> AudioAnalyzer::analyze (std::shared_ptr<const juce::AudioB
             const Candidate* nx = nextEval + 1 < cands.size() ? &cands[nextEval + 1] : nullptr;
             const Verdict v = evaluator.run (mono.data(), total, c, nx);
             ++nextEval;
-            if (v.noise || v.cat < 0) continue;
-            if (v.contaminated) { ++built.discarded[(size_t) v.cat]; continue; }
-            Hit h; h.start = c.start; h.end = v.end; h.clean = v.clean; h.peak = v.peak;
-            built.hits[(size_t) v.cat].push_back (h);
-            changed = true;
+            if (v.noise) continue;
+            for (int cat = 0; cat < 3; ++cat)
+            {
+                if (! v.include[cat]) continue;
+                Hit h; h.start = c.start; h.end = v.end[cat]; h.clean = v.clean[cat]; h.peak = v.peak;
+                if (v.contaminated[cat]) { ++built.discarded[(size_t) cat]; built.spare[(size_t) cat].push_back (h); continue; }
+                built.hits[(size_t) cat].push_back (h);
+                changed = true;
+            }
         }
     };
 
